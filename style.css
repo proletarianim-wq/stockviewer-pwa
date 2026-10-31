@@ -978,6 +978,102 @@ button {
   border-bottom: 0;
 }
 
+.asset-summary-fx {
+  margin-top: 3px;
+  font-family: var(--font-15-family);
+  font-size: var(--font-15-size);
+  font-weight: var(--font-15-weight);
+  color: var(--color-ui-muted);
+  text-align: right;
+}
+
+.asset-compact-row {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.asset-compact-row:first-child {
+  padding-top: 4px;
+}
+
+.asset-compact-row:last-child {
+  border-bottom: 0;
+}
+
+.asset-compact-heading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 42px 70px;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 2px;
+}
+
+.asset-compact-name.stock-name {
+  min-width: 0;
+  color: var(--font-04-color);
+}
+
+.asset-compact-data {
+  display: grid;
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 0.9fr) minmax(0, 1.35fr);
+  gap: 2px 6px;
+  align-items: baseline;
+}
+
+.asset-compact-cell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 0;
+  min-width: 0;
+  text-align: right;
+  font-family: var(--font-15-family);
+  font-size: var(--font-15-size);
+  font-weight: var(--font-15-weight);
+  letter-spacing: var(--font-15-letter-spacing);
+}
+
+.asset-compact-cell > span {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.asset-compact-cell.current-price {
+  font-size: var(--font-12-size);
+  font-weight: var(--font-12-weight);
+}
+
+.asset-compact-cell .asset-profit {
+  margin-top: 0;
+}
+
+.asset-compact-cash {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) 36px 70px;
+  gap: 5px;
+  align-items: center;
+  padding: 12px 0 4px;
+}
+
+.asset-compact-cash-amount {
+  font-family: var(--font-32-family);
+  font-size: var(--font-32-size);
+  font-weight: var(--font-32-weight);
+  white-space: nowrap;
+}
+
+.asset-compact-cash-detail {
+  min-width: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+  color: var(--color-ui-muted);
+  font-family: var(--font-15-family);
+  font-size: var(--font-15-size);
+  font-weight: var(--font-15-weight);
+}
+
 .asset-live-row {
   display: grid;
   grid-template-columns: var(--asset-live-columns);
@@ -1163,12 +1259,6 @@ button {
   letter-spacing: var(--font-42-letter-spacing);
   white-space: nowrap;
   text-align: right;
-}
-
-.asset-all-holdings-card .asset-total-weight {
-  padding-bottom: 10px;
-  margin-bottom: 8px;
-  border-bottom: 1px solid var(--color-line);
 }
 
 .weight-detail-list {

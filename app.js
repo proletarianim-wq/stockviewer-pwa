@@ -1831,19 +1831,20 @@ function renderPortfolioSummaryCard(extraHtml = "", className = "") {
           <div class="amount-main">${formatWon(s.total)}</div>
           <div class="principal-line">${formatWon(s.basis)}<span class="pill-label principal-label-after">원금</span></div>
         </div>
-        ${renderPortfolioProfitColumn_(s, true)}
+        ${renderPortfolioProfitColumn_(s, true, "", className.split(/\s+/).includes("asset-top-card"))}
       </div>
       ${extraHtml ? `<div class="portfolio-summary-extra">${extraHtml}</div>` : ""}
     </section>
   `;
 }
 
-function renderPortfolioProfitColumn_(s, showPriceBasis = false, priceBasisText = "") {
+function renderPortfolioProfitColumn_(s, showPriceBasis = false, priceBasisText = "", showFx = false) {
   const basisText = showPriceBasis ? (priceBasisText || renderPriceBasisText()) : "";
   return `
     <div class="portfolio-profit-column ${showPriceBasis ? "with-price-basis" : ""}">
       ${renderProfitList(s)}
       ${showPriceBasis ? `<div class="portfolio-price-basis">${escapeHtml(basisText)}</div>` : ""}
+      ${showFx ? renderAssetFx_() : ""}
     </div>
   `;
 }
@@ -2058,16 +2059,7 @@ function renderAssetTab() {
     카드 안 top-card-title 위치에 계좌명을 넣습니다.
   */
   const topHtml = renderPortfolioSummaryCard("", "asset-top-card");
-  const weightHtml = renderWeightBarLayout(
-    groupSmall(weightItemsFor("전체계좌").filter(i => Number(i.valueKrw || 0) > 0)),
-    buildSymbolColorMap()
-  );
-  const allHoldingsHtml = renderAccountContentCard(
-    "보유종목",
-    `<div class="asset-total-weight">${weightHtml}</div>${renderAssetAccountDetails("전체계좌")}`,
-    0,
-    "asset-all-holdings-card"
-  );
+  const allHoldingsHtml = `<section class="portfolio-summary-card asset-all-holdings-card">${renderAssetAccountDetails("전체계좌")}</section>`;
 
   const accountHtml = accountNames()
     .map((a, i) => renderAssetAccountCard(a, renderAssetAccountDetails(a), i + 1))
@@ -2120,10 +2112,61 @@ function renderAssetAccountDetails(account) {
   const invRate = total ? invValue / total : 0;
   const cashRate = total ? cashValue / total : 0;
 
+  const colors = buildSymbolColorMap();
   return `
-    ${inv.map(renderLiveAssetRow).join("")}
-    ${renderCashSummaryRow(cash, total)}
+    ${inv.map(i => renderCompactAssetRow_(i, total, colors)).join("")}
+    ${renderCompactCashRow_(cash, total)}
   `;
+}
+
+function renderAssetFx_() {
+  const rate = Number(state.data?.usdKrw || 0);
+  if (!Number.isFinite(rate) || rate <= 0) return "";
+  const source = state.data?.fxSource;
+  const label = source === "fallback" ? "고정대체환율" : source === "snapshot" ? "저장환율" : "환율";
+  const date = source === "snapshot" && state.data?.fxBasisDate
+    ? ` · ${String(state.data.fxBasisDate).slice(5).replace("-", ".")}` : "";
+  return `<div class="asset-summary-fx">${label} <span class="cash-summary-fx-value">${formatNumberFixed(rate, 1)}</span>${escapeHtml(date)}</div>`;
+}
+
+function renderCompactAssetRow_(item, total, colors) {
+  const weight = total ? Number(item.valueKrw || 0) / total : 0;
+  const dayClass = Number(item.dayChangeAmount || 0) >= 0 ? "profit" : "loss";
+  const profitClass = Number(item.profit || 0) >= 0 ? "profit" : "loss";
+  const dayAmount = Number(item.dayChangeAmount || 0) * Number(item.quantity || 0) * Number(item.fxRate || 1);
+  return `
+    <div class="asset-compact-row">
+      <div class="asset-compact-heading">
+        <div class="asset-compact-name stock-name">${escapeHtml(displayName(item))}</div>
+        <span class="weight-detail-rate">${formatPlainRate(weight)}</span>
+        ${renderWeightRowBar_(weight, symbolColor(item, colors))}
+      </div>
+      <div class="asset-compact-data">
+        <div class="asset-compact-cell current-price"><span class="asset-live-label">현재가</span><span>${formatPrice(item.currentPrice, item.currency)}</span></div>
+        <div class="asset-compact-cell day-change ${dayClass}"><span>${formatChange(item.dayChangeAmount, item.currency)} (${formatPlainRate2(Math.abs(item.dayChangeRate))})</span></div>
+        <div class="asset-compact-cell asset-compact-meta"><span class="asset-live-label">평단</span><span>${formatPrice(item.avgPrice, item.currency)}</span><span class="asset-live-label">수량</span><span>${formatQty(item.quantity, item.symbol).replace(" 주", "")}</span></div>
+        <div class="asset-compact-cell"><span class="asset-live-label">평가액</span><span class="asset-amount">${formatWon(item.valueKrw)}</span></div>
+        <div class="asset-compact-cell day-change ${dayClass}"><span>${formatWonSign(dayAmount)}</span></div>
+        <div class="asset-compact-cell"><span class="asset-live-label">손익</span><span class="asset-profit ${profitClass}">${formatWonSign(item.profit)} (${formatPlainRate(Math.abs(item.profitRate))})</span></div>
+      </div>
+    </div>
+  `;
+}
+
+function renderCompactCashRow_(items, total) {
+  if (!items.length) return "";
+  const value = sum(items, "valueKrw");
+  const weight = total ? value / total : 0;
+  const krw = sum(items.filter(i => i.symbol === "CASH_KRW"), "quantity");
+  const usd = sum(items.filter(i => i.symbol === "CASH_USD"), "quantity");
+  const detail = [krw ? formatWon(krw) : "", usd ? formatUsdCash(usd) : ""].filter(Boolean).join(" + ");
+  return `<div class="asset-compact-cash">
+    <span class="asset-compact-name stock-name">예수금</span>
+    <span class="asset-compact-cash-amount">${formatWon(value)}</span>
+    <span class="asset-compact-cash-detail">${detail}</span>
+    <span class="weight-detail-rate">${formatPlainRate(weight)}</span>
+    ${renderWeightRowBar_(weight, "var(--symbol-chart-cash)")}
+  </div>`;
 }
 
 /*
