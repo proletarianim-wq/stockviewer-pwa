@@ -1831,20 +1831,19 @@ function renderPortfolioSummaryCard(extraHtml = "", className = "") {
           <div class="amount-main">${formatWon(s.total)}</div>
           <div class="principal-line">${formatWon(s.basis)}<span class="pill-label principal-label-after">원금</span></div>
         </div>
-        ${renderPortfolioProfitColumn_(s, true, "", className.split(/\s+/).includes("asset-top-card"))}
+        ${renderPortfolioProfitColumn_(s, true)}
       </div>
       ${extraHtml ? `<div class="portfolio-summary-extra">${extraHtml}</div>` : ""}
     </section>
   `;
 }
 
-function renderPortfolioProfitColumn_(s, showPriceBasis = false, priceBasisText = "", showFx = false) {
+function renderPortfolioProfitColumn_(s, showPriceBasis = false, priceBasisText = "") {
   const basisText = showPriceBasis ? (priceBasisText || renderPriceBasisText()) : "";
   return `
     <div class="portfolio-profit-column ${showPriceBasis ? "with-price-basis" : ""}">
       ${renderProfitList(s)}
       ${showPriceBasis ? `<div class="portfolio-price-basis">${escapeHtml(basisText)}</div>` : ""}
-      ${showFx ? renderAssetFx_() : ""}
     </div>
   `;
 }
@@ -2119,33 +2118,39 @@ function renderAssetAccountDetails(account) {
   `;
 }
 
-function renderAssetFx_() {
-  const rate = Number(state.data?.usdKrw || 0);
+function renderAssetFx_(fxContext = state.data) {
+  const rate = Number(fxContext?.usdKrw || 0);
   if (!Number.isFinite(rate) || rate <= 0) return "";
-  const source = state.data?.fxSource;
+  const source = fxContext?.fxSource;
   const label = source === "fallback" ? "고정대체환율" : source === "snapshot" ? "저장환율" : "환율";
-  const date = source === "snapshot" && state.data?.fxBasisDate
-    ? ` · ${String(state.data.fxBasisDate).slice(5).replace("-", ".")}` : "";
-  return `<div class="asset-summary-fx">${label} <span class="cash-summary-fx-value">${formatNumberFixed(rate, 1)}</span>${escapeHtml(date)}</div>`;
+  const date = source === "snapshot" && fxContext?.fxBasisDate
+    ? ` · ${String(fxContext.fxBasisDate).slice(5).replace("-", ".")}` : "";
+  return `<span>${label} ${formatNumberFixed(rate, 1)}${escapeHtml(date)}</span>`;
 }
 
 function renderCompactAssetRow_(item, total, colors) {
   const weight = total ? Number(item.valueKrw || 0) / total : 0;
+  const priceChange = Number(item.dayChangeAmount || 0);
+  const priceDirection = priceChange > 0 ? "▲" : priceChange < 0 ? "▼" : "";
+  const priceRateSign = priceChange > 0 ? "+" : priceChange < 0 ? "-" : "";
   const dayClass = Number(item.dayChangeAmount || 0) >= 0 ? "profit" : "loss";
   const profitClass = Number(item.profit || 0) >= 0 ? "profit" : "loss";
   const dayAmount = Number(item.dayChangeAmount || 0) * Number(item.quantity || 0) * Number(item.fxRate || 1);
   return `
     <div class="asset-compact-row">
       <div class="asset-compact-heading">
-        <div class="asset-compact-name stock-name">${escapeHtml(displayName(item))}</div>
+        <div class="asset-compact-name-group">
+          <span class="asset-name-bullet" style="background:${escapeHtml(symbolColor(item, colors))};" aria-hidden="true"></span>
+          <div class="asset-compact-name stock-name">${escapeHtml(displayName(item))}</div>
+        </div>
         <span class="weight-detail-rate">${formatPlainRate(weight)}</span>
         ${renderWeightRowBar_(weight, symbolColor(item, colors))}
       </div>
       <div class="asset-compact-data">
         <div class="asset-compact-cell current-price"><span class="asset-live-label">현재가</span><span>${formatPrice(item.currentPrice, item.currency)}</span></div>
-        <div class="asset-compact-cell day-change ${dayClass}"><span>${formatChange(item.dayChangeAmount, item.currency)} (${formatPlainRate2(Math.abs(item.dayChangeRate))})</span></div>
-        <div class="asset-compact-cell asset-compact-meta"><span class="asset-live-label">평단</span><span>${formatPrice(item.avgPrice, item.currency)}</span><span class="asset-live-label">수량</span><span>${formatQty(item.quantity, item.symbol).replace(" 주", "")}</span></div>
         <div class="asset-compact-cell"><span class="asset-live-label">평가액</span><span class="asset-amount">${formatWon(item.valueKrw)}</span></div>
+        <div class="asset-compact-cell asset-compact-meta"><span class="asset-live-label">평단</span><span>${formatPrice(item.avgPrice, item.currency)}</span><span class="asset-live-label">수량</span><span>${formatQty(item.quantity, item.symbol).replace(" 주", "")}</span></div>
+        <div class="asset-compact-cell day-change ${dayClass}"><span><span class="asset-price-arrow">${priceDirection}</span>${formatChange(priceChange, item.currency).replace(/^[+-]/, "")}(${priceRateSign}${formatPlainRate2(Math.abs(item.dayChangeRate))})</span></div>
         <div class="asset-compact-cell day-change ${dayClass}"><span>${formatWonSign(dayAmount)}</span></div>
         <div class="asset-compact-cell"><span class="asset-live-label">손익</span><span class="asset-profit ${profitClass}">${formatWonSign(item.profit)} (${formatPlainRate(Math.abs(item.profitRate))})</span></div>
       </div>
@@ -2153,19 +2158,27 @@ function renderCompactAssetRow_(item, total, colors) {
   `;
 }
 
-function renderCompactCashRow_(items, total) {
+function renderCompactCashRow_(items, total, fxContext = state.data) {
   if (!items.length) return "";
   const value = sum(items, "valueKrw");
   const weight = total ? value / total : 0;
   const krw = sum(items.filter(i => i.symbol === "CASH_KRW"), "quantity");
   const usd = sum(items.filter(i => i.symbol === "CASH_USD"), "quantity");
-  const detail = [krw ? formatWon(krw) : "", usd ? formatUsdCash(usd) : ""].filter(Boolean).join(" + ");
+  const detail = [krw ? formatWon(krw) : "", usd ? "$ " + formatNumber(usd) : ""].filter(Boolean).join(" + ");
   return `<div class="asset-compact-cash">
-    <span class="asset-compact-name stock-name">예수금</span>
-    <span class="asset-compact-cash-amount">${formatWon(value)}</span>
-    <span class="asset-compact-cash-detail">${detail}</span>
-    <span class="weight-detail-rate">${formatPlainRate(weight)}</span>
-    ${renderWeightRowBar_(weight, "var(--symbol-chart-cash)")}
+    <div class="asset-compact-heading">
+      <span class="asset-compact-name-group">
+        <span class="asset-name-bullet" style="background:var(--symbol-chart-cash);" aria-hidden="true"></span>
+        <span class="asset-compact-name stock-name">예수금</span>
+      </span>
+      <span class="weight-detail-rate">${formatPlainRate(weight)}</span>
+      ${renderWeightRowBar_(weight, "var(--symbol-chart-cash)")}
+    </div>
+    <div class="asset-compact-data">
+      <div class="asset-compact-cell"><span class="asset-compact-cash-amount">${formatWon(value)}</span></div>
+      <div class="asset-compact-cash-detail">${detail}</div>
+      <div class="asset-compact-cash-detail">${renderAssetFx_(fxContext)}</div>
+    </div>
   </div>`;
 }
 
@@ -2563,12 +2576,7 @@ function renderHistoricalAssetView() {
   if (!detail) return `<div class="loading-screen">과거 스냅샷을 선택하세요.</div>`;
 
   const topHtml = renderHistoricalPortfolioSummaryCard("전체계좌", "", "asset-top-card");
-  const allHoldingsHtml = renderAccountContentCard(
-    "보유종목",
-    renderHistoricalAssetAccountDetails("전체계좌"),
-    0,
-    "asset-all-holdings-card"
-  );
+  const allHoldingsHtml = `<section class="portfolio-summary-card asset-all-holdings-card">${renderHistoricalAssetAccountDetails("전체계좌")}</section>`;
 
   const accountHtml = historicalAccountNames_()
     .map((a, i) => renderHistoricalAssetAccountCard(a, renderHistoricalAssetAccountDetails(a), i + 1))
@@ -2686,22 +2694,27 @@ function renderHistoricalAssetAccountContent(account) {
 
 function renderHistoricalAssetAccountDetails(account) {
   const detail = snapshotDetailOrEmpty_();
-  const fxContext = detail?.isLive ? state.data : { fxSource: "snapshot", fxBasisDate: detail?.date || "" };
+  const usdHolding = (detail?.holdings || []).find(i =>
+    i.currency === "USD" && Number(i.fxRate) > 0
+  );
+  const fxContext = detail?.isLive ? state.data : {
+    usdKrw: Number(usdHolding?.fxRate || 0),
+    fxSource: "snapshot",
+    fxBasisDate: detail?.date || ""
+  };
   const items = historicalItemsFor_(account);
   const inv = investments(items);
   const cash = cashItems(items);
   const invValue = sum(inv, "valueKrw");
   const cashValue = sum(cash, "valueKrw");
   const total = invValue + cashValue;
-  const invRate = total ? invValue / total : 0;
-  const cashRate = total ? cashValue / total : 0;
-
+  const colors = buildHistoricalSymbolColorMap_(detail?.holdings || []);
   return `
-    ${inv.map(renderHistoricalAssetRow).join("")}
-    ${renderCashSummaryRow(cash, total, fxContext)}
+    ${inv.map(item => renderHistoricalAssetRow(item, total, colors)).join("")}
+    ${renderCompactCashRow_(cash, total, fxContext)}
   `;
 }
-function renderHistoricalAssetRow(item) {
+function renderHistoricalAssetRow(item, total, colors) {
   const quantity = Number(item?.quantity || 0);
   const fxRate = Number(item?.fxRate || 1);
   const dayProfit = Number(item?.dayProfit || 0);
@@ -2714,11 +2727,11 @@ function renderHistoricalAssetRow(item) {
     : (quantity && fxRate ? dayProfit / quantity / fxRate : 0);
   const hasStoredDayChangeRate = item?.dayChangeRate !== null && item?.dayChangeRate !== undefined;
 
-  return renderLiveAssetRow({
+  return renderCompactAssetRow_({
     ...item,
     dayChangeAmount,
     dayChangeRate: Number(hasStoredDayChangeRate ? item.dayChangeRate : item?.dayProfitRate || 0)
-  });
+  }, total, colors);
 }
 function buildSnapshotDetailFromCachedSnapshots_(requestedDate = "") {
   const today = koreaTodayKey_();
@@ -4294,13 +4307,13 @@ function formatWatchlistPrice(item) {
 function formatWatchlistChange(item) {
   const amount = Number(item.dayChangeAmount || 0);
   const rate = Math.abs(Number(item.dayChangeRate || 0));
+  const direction = amount > 0 ? "▲" : amount < 0 ? "▼" : "";
+  const rateSign = amount > 0 ? "+" : amount < 0 ? "-" : "";
+  const amountText = isIndexItem_(item)
+    ? formatNumberFixed(Math.abs(amount), 2)
+    : formatChange(amount, item.currency).replace(/^[+-]/, "");
 
-  if (isIndexItem_(item)) {
-    const sign = amount > 0 ? "+" : amount < 0 ? "-" : "+";
-    return `${sign}${formatNumberFixed(Math.abs(amount), 2)} (${formatPlainRate2(rate)})`;
-  }
-
-  return `${formatChange(amount, item.currency)} (${formatPlainRate2(rate)})`;
+  return `${direction ? `<span class="asset-price-arrow">${direction}</span>` : ""}${amountText}(${rateSign}${formatPlainRate2(rate)})`;
 }
 
 function formatNumberFixed(value, digits = 2) {
