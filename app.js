@@ -411,7 +411,8 @@ function buildHoldingsFromBase_(base, quoteData = {}) {
         principal,
         principalKrw,
         profit,
-        profitRate
+        profitRate,
+        ...quoteSessionFields_(quote)
       };
     })
     .filter(x => Math.abs(Number(x.quantity || 0)) > 0.000001);
@@ -449,9 +450,18 @@ function buildWatchlistItemsFromBase_(base, quoteData = {}) {
       currentPrice: Number(quote.currentPrice || 0),
       dayChangeAmount: Number(quote.dayChangeAmount || 0),
       dayChangeRate: Number(quote.dayChangeRate || 0),
-      fxRate
+      fxRate,
+      ...quoteSessionFields_(quote)
     };
   }).filter(item => item.symbol);
+}
+
+function quoteSessionFields_(quote) {
+  if (!quote?.usSession) return {};
+  const fields = ["usSession", "sessionDate", "sessionKey", "sessionStart", "sessionEnd",
+    "previousClose", "regularClose", "regularCloseChangeAmount", "regularCloseChangeRate",
+    "regularCloseDate", "cycleBasisDate", "quoteAt", "quoteStale", "quoteUnavailable"];
+  return Object.fromEntries(fields.map(key => [key, quote[key]]));
 }
 
 function resolveQuoteFx_(base, quoteData) {
@@ -599,33 +609,31 @@ async function fetchQuotesFromWorker_(base, scope = "all", addProgress = null) {
       isDomesticStockTargetClient_(target) || isDomesticIndexTargetClient_(target)
     )
     : [];
-  const hasOverseasStocks = allTargets.some(isOverseasStockTargetClient_);
-  const marketStatus = hasOverseasStocks
+  const usTargets = allTargets.filter(isUsStockTargetClient_);
+  const otherTargets = allTargets.filter(t => !isUsStockTargetClient_(t));
+  const hasOverseasStocks = otherTargets.some(isOverseasStockTargetClient_);
+  let marketStatus = (hasOverseasStocks || usTargets.length)
     ? await fetchUsMarketStatusFromWorker_()
     : { isRegularOpen: true, reason: "no_overseas_stocks" };
   const useDailyClose = hasOverseasStocks && !marketStatus.isRegularOpen;
 
-  let liveTargets = allTargets;
+  let liveTargets = otherTargets;
   let overseasDailyCloseTargets = [];
 
   /*
-    Worker가 미국 동부시간, 주말, 휴장일, 조기 폐장을 반영해
-    실제 정규장 운영 여부를 판정합니다. 정규장 외에는 미국 주식/ETF의
-    프리마켓/애프터마켓 가격을 메인 현재가로 쓰지 않습니다.
-    - 국내주식/국내지수/해외지수: 기존 /quotes 유지
-    - 미국 주식/ETF: 새로고침할 때마다 /overseas-close-quotes로
-      마지막 완료 거래일의 정규장 마감 시세를 조회합니다.
+    미국 주식/ETF는 /us-session-quotes에서 현재 세션 시세와
+    정규장 기준 종가를 함께 받습니다. 국내·지수의 기존 경로는 유지합니다.
   */
   if (useDailyClose) {
-    overseasDailyCloseTargets = allTargets.filter(isOverseasStockTargetClient_);
-    liveTargets = allTargets.filter(t => !isOverseasStockTargetClient_(t));
+    overseasDailyCloseTargets = otherTargets.filter(isOverseasStockTargetClient_);
+    liveTargets = otherTargets.filter(t => !isOverseasStockTargetClient_(t));
 
     addProgress?.(
       `미국 정규장 외 시간입니다. 미국 주식/ETF ${overseasDailyCloseTargets.length}개는 정규장 마감 시세를 사용합니다.`
     );
   } else {
     addProgress?.(
-      `미국 정규장 시간입니다. 해외주식/ETF를 포함해 ${allTargets.length}개를 실시간 시세로 조회합니다.`
+      `국내·지수 등 ${liveTargets.length}개 종목을 기존 시세 경로로 조회합니다.`
     );
   }
 
@@ -654,6 +662,34 @@ async function fetchQuotesFromWorker_(base, scope = "all", addProgress = null) {
       throttleMs
     );
     addProgress?.(`미국 정규장 마감 시세 ${Object.keys(closeData.quotes || {}).length}개를 받아왔습니다.`);
+  }
+
+  let usSessionData = null;
+  if (usTargets.length) {
+    addProgress?.(`미국 ${usTargets.length}개 종목의 현재 세션 시세와 정규장 종가를 조회합니다.`);
+    try {
+      usSessionData = await fetchUsSessionQuotesFromWorker_(usTargets, throttleMs);
+      marketStatus = usSessionData.marketStatus;
+    } catch (err) {
+      usSessionData = { quotes: {}, errors: [{ error: err?.message || String(err) }] };
+    }
+    for (const target of usTargets) {
+      if (usSessionData.quotes?.[target.symbol]) continue;
+      const previous = state.data?.holdings?.find(i => i.symbol === target.symbol && i.currentPrice > 0) ||
+        state.data?.watchlistItems?.find(i => i.symbol === target.symbol && i.currentPrice > 0);
+      if (!previous) throw new Error(`${target.symbol}: 미국 시세·정규장 기준 종가를 받지 못했습니다. Worker 배포와 시세 응답을 확인하세요.`);
+      usSessionData.quotes[target.symbol] = {
+        ...previous, usSession: previous.usSession || "unavailable", quoteStale: true, quoteUnavailable: true
+      };
+      if (marketStatus.session === "closed" && previous.regularClose > 0) {
+        Object.assign(usSessionData.quotes[target.symbol], {
+          currentPrice: previous.regularClose, previousClose: previous.regularClose,
+          dayChangeAmount: 0, dayChangeRate: 0, usSession: "closed",
+          sessionDate: marketStatus.sessionDate,
+          sessionKey: `${marketStatus.sessionDate}:closed`
+        });
+      }
+    }
   }
 
   let domesticCloseData = null;
@@ -685,6 +721,7 @@ async function fetchQuotesFromWorker_(base, scope = "all", addProgress = null) {
     useDomesticDailyClose,
     domesticDailyCloseBasisDate,
     domesticCloseData,
+    usSessionData,
     marketStatus,
     totalTargetCount: allTargets.length,
     liveTargetCount: liveTargets.length,
@@ -784,6 +821,20 @@ async function fetchOverseasDailyCloseFromWorker_(targets, throttleMs = 120) {
   return data;
 }
 
+async function fetchUsSessionQuotesFromWorker_(targets, throttleMs) {
+  const endpoint = new URL("us-session-quotes", CONFIG.quoteApiUrl.endsWith("/") ? CONFIG.quoteApiUrl : CONFIG.quoteApiUrl + "/");
+  if (CONFIG.token) endpoint.searchParams.set("token", CONFIG.token);
+  const res = await fetch(endpoint.toString(), {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ targets, throttleMs })
+  });
+  const data = await readWorkerJsonResponse_(res, "Worker 미국 세션 시세");
+  if (!res.ok || data?.ok === false || !data.marketStatus?.session) {
+    throw new Error(data?.error || `Worker 미국 세션 조회 실패 HTTP ${res.status}`);
+  }
+  return data;
+}
+
 async function fetchDomesticDailyCloseFromWorker_(targets, bymd, throttleMs = 120) {
   const endpoint = new URL("domestic-close-quotes", CONFIG.quoteApiUrl.endsWith("/") ? CONFIG.quoteApiUrl : CONFIG.quoteApiUrl + "/");
   if (CONFIG.token) endpoint.searchParams.set("token", CONFIG.token);
@@ -826,8 +877,10 @@ function mergeWorkerQuoteData_(liveData = {}, closeData = null, meta = {}) {
   const liveErrors = Array.isArray(liveData.errors) ? liveData.errors : [];
   const domesticCloseErrors = Array.isArray(domesticCloseData?.errors) ? domesticCloseData.errors : [];
   const closeErrors = Array.isArray(closeData?.errors) ? closeData.errors : [];
+  const usData = meta.usSessionData;
+  const usErrors = Array.isArray(usData?.errors) ? usData.errors : [];
 
-  const fxResponses = (meta.useDailyClose ? [closeData, liveData] : [liveData, closeData]).filter(Boolean);
+  const fxResponses = [usData, ...(meta.useDailyClose ? [closeData, liveData] : [liveData, closeData])].filter(Boolean);
   const fxData = fxResponses.find(data => data.fxLookupSucceeded === true &&
     Number(data.usdKrw) > 500 && Number(data.usdKrw) < 3000) || fxResponses[0] || {};
   const usdKrw = Number(fxData.usdKrw || 0);
@@ -842,12 +895,14 @@ function mergeWorkerQuoteData_(liveData = {}, closeData = null, meta = {}) {
     quotes: {
       ...liveQuotes,
       ...domesticCloseQuotes,
-      ...closeQuotes
+      ...closeQuotes,
+      ...(usData?.quotes || {})
     },
     errors: [
       ...liveErrors,
       ...domesticCloseErrors,
-      ...closeErrors
+      ...closeErrors,
+      ...usErrors
     ],
     debugTiming: {
       ...(liveData.debugTiming || {}),
@@ -855,6 +910,7 @@ function mergeWorkerQuoteData_(liveData = {}, closeData = null, meta = {}) {
       domesticDailyCloseTradeDate: normalizeMarketDateKey_(domesticCloseData?.tradeDate),
       domesticDailyCloseBasisDate: normalizeMarketDateKey_(meta.domesticDailyCloseBasisDate),
       overseasDailyClose: closeData?.debugTiming || null,
+      usSessionQuotes: usData?.debugTiming || null,
       overseasDailyCloseTradeDate: normalizeMarketDateKey_(closeData?.tradeDate),
       marketStatus: meta.marketStatus || null,
       useDailyClose: !!meta.useDailyClose,
@@ -866,8 +922,8 @@ function mergeWorkerQuoteData_(liveData = {}, closeData = null, meta = {}) {
       overseasDailyCloseTargetCount: meta.overseasDailyCloseTargetCount || 0,
       liveQuoteCount: Object.keys(liveQuotes).length,
       overseasDailyCloseQuoteCount: Object.keys(closeQuotes).length,
-      quoteCount: Object.keys({ ...liveQuotes, ...domesticCloseQuotes, ...closeQuotes }).length,
-      errorCount: liveErrors.length + domesticCloseErrors.length + closeErrors.length
+      quoteCount: Object.keys({ ...liveQuotes, ...domesticCloseQuotes, ...closeQuotes, ...(usData?.quotes || {}) }).length,
+      errorCount: liveErrors.length + domesticCloseErrors.length + closeErrors.length + usErrors.length
     }
   };
 }
@@ -889,6 +945,11 @@ function isDomesticIndexTargetClient_(target) {
   const exchange = String(target.exchange || "").trim().toUpperCase();
   const assetType = String(target.assetType || "").trim();
   return exchange === "IDX_KR" || assetType.includes("국내지수");
+}
+
+function isUsStockTargetClient_(target) {
+  if (!target || isCash(target.symbol) || isOverseasIndexTargetClient_(target)) return false;
+  return ["NAS", "NYS", "AMS", "NASDAQ", "NYSE", "AMEX"].includes(String(target.exchange || "").toUpperCase());
 }
 
 function isOverseasStockTargetClient_(target) {
@@ -1068,9 +1129,28 @@ async function bootApp() {
   try {
     await loadConfig();
     await loadAppData_("startup");
+    setupUsSessionBoundaryRefresh_();
   } catch (err) {
     renderError(err.message || String(err));
   }
+}
+
+function setupUsSessionBoundaryRefresh_() {
+  let lastAttempt = 0;
+  const check = async () => {
+    if (document.hidden || state.isRefreshing || !state.data || !CONFIG.quoteApiUrl) return;
+    const now = Date.now();
+    const status = currentUsMarketStatusForProfit_(new Date(now));
+    if (!status.session) return;
+    const key = `${status.sessionDate}:${status.session}`;
+    const needsRefresh = holdings().some(i => i.usSession && i.sessionKey !== key) ||
+      (state.data.watchlistItems || []).some(i => i.usSession && i.sessionKey !== key);
+    if (!needsRefresh || now - lastAttempt < 60000) return;
+    lastAttempt = now;
+    await refreshQuotesOnly();
+  };
+  setInterval(check, 15000);
+  document.addEventListener("visibilitychange", check);
 }
 
 /*
@@ -1345,7 +1425,8 @@ function updateHoldingWithQuote(item, quotes, usdKrw) {
     principal,
     principalKrw,
     profit,
-    profitRate
+    profitRate,
+    ...quoteSessionFields_(quote)
   };
 }
 
@@ -1717,7 +1798,7 @@ function dayProfit(items) {
 
     // 현재 보유수량을 전장에도 보유했다고 가정합니다.
     // API의 주당 전장대비 등락액을 우선 사용하여 종목행 손익과 상단 합계를 일치시킵니다.
-    let previousPrice = currentPrice - changeAmount;
+    let previousPrice = Number(i.previousClose) > 0 ? Number(i.previousClose) : currentPrice - changeAmount;
     if ((!Number.isFinite(previousPrice) || previousPrice <= 0) && Number.isFinite(changeRate) && changeRate > -0.99) {
       previousPrice = currentPrice / (1 + changeRate);
     }
@@ -1726,7 +1807,7 @@ function dayProfit(items) {
     }
 
     if (shouldIncludeInDailyProfit_(i, policy)) {
-      amount += changeAmount * quantity * fxRate;
+      amount += holdingDailyProfit_(i, policy);
     }
   });
 
@@ -1738,11 +1819,6 @@ function dailyProfitPolicy_(now) {
   const minutes = koreaTimeMinutes_(d);
   const todayKey = koreaDateKey_(d);
 
-  // 한국시간 08:00에 오늘손익을 초기화합니다.
-  if (minutes >= 8 * 60 && minutes < 9 * 60) {
-    return { domestic: false, overseas: false };
-  }
-
   // 국내 손익은 거래일 09:00부터 다음 날 08:00까지 유지합니다.
   const domesticDateKey = minutes < 8 * 60
     ? koreaAddDays_(todayKey, -1)
@@ -1750,13 +1826,20 @@ function dailyProfitPolicy_(now) {
   const domestic = (minutes < 8 * 60 || minutes >= 9 * 60) &&
     isKoreaTradingDay_(domesticDateKey);
 
-  // 미국 손익은 정규장 개장부터 다음 한국시간 08:00까지 유지합니다.
+  // 미국은 Over→Pre→정규→After 한 사이클. 미국 거래 공백에만 0으로 초기화한다.
   const marketStatus = currentUsMarketStatusForProfit_(d);
-  const overseas = minutes < 8 * 60
-    ? hasUsSessionStarted_(marketStatus)
-    : !!marketStatus.isRegularOpen;
+  const overseas = marketStatus.session
+    ? ["over", "pre", "regular", "after"].includes(marketStatus.session)
+    : !(minutes >= 8 * 60 && minutes < 9 * 60) &&
+      (minutes < 8 * 60 ? hasUsSessionStarted_(marketStatus) : !!marketStatus.isRegularOpen);
 
-  return { domestic, overseas };
+  return { domestic, overseas, usSessionKey: `${marketStatus.sessionDate}:${marketStatus.session}` };
+}
+
+function holdingDailyProfit_(item, policy = dailyProfitPolicy_(new Date())) {
+  if (!shouldIncludeInDailyProfit_(item, policy)) return 0;
+  if (item.usSession && item.sessionKey !== policy.usSessionKey) return 0;
+  return Number(item.dayChangeAmount || 0) * Number(item.quantity || 0) * Number(item.fxRate || 1);
 }
 
 function shouldIncludeInDailyProfit_(item, policy) {
@@ -1767,6 +1850,16 @@ function shouldIncludeInDailyProfit_(item, policy) {
 
 function currentUsMarketStatusForProfit_(now) {
   const serverStatus = state.data?.debugTiming?.marketStatus;
+  if (Array.isArray(serverStatus?.sessionWindows)) {
+    const stamp = (now || new Date()).toISOString();
+    const active = serverStatus.sessionWindows.find(w => stamp >= w.start && stamp < w.end);
+    const eastern = getLocalUsMarketStatus_(now || new Date());
+    return {
+      ...serverStatus, session: active?.session || "closed",
+      sessionDate: active?.sessionDate || eastern.marketDate,
+      sessionStart: active?.start || "", sessionEnd: active?.end || ""
+    };
+  }
   if (serverStatus && isValidYmdKey_(serverStatus.marketDate)) return serverStatus;
   return getLocalUsMarketStatus_(now);
 }
@@ -2128,14 +2221,19 @@ function renderAssetFx_(fxContext = state.data) {
   return `<span>${label} ${formatNumberFixed(rate, 1)}${escapeHtml(date)}</span>`;
 }
 
-function renderCompactAssetRow_(item, total, colors) {
+function renderCompactAssetRow_(item, total, colors, historical = false) {
   const weight = total ? Number(item.valueKrw || 0) / total : 0;
   const priceChange = Number(item.dayChangeAmount || 0);
   const priceDirection = priceChange > 0 ? "▲" : priceChange < 0 ? "▼" : "";
   const priceRateSign = priceChange > 0 ? "+" : priceChange < 0 ? "-" : "";
   const dayClass = Number(item.dayChangeAmount || 0) >= 0 ? "profit" : "loss";
   const profitClass = Number(item.profit || 0) >= 0 ? "profit" : "loss";
-  const dayAmount = Number(item.dayChangeAmount || 0) * Number(item.quantity || 0) * Number(item.fxRate || 1);
+  const dayAmount = historical
+    ? Number(item.dayChangeAmount || 0) * Number(item.quantity || 0) * Number(item.fxRate || 1)
+    : holdingDailyProfit_(item);
+  const priceLabel = historical ? "현재가" : item.usSession
+    ? (item.quoteUnavailable ? (item.currentPrice === item.regularClose ? "정규마감" : "최근시세") : ({ over: "Over", pre: "Pre", after: "After", closed: "정규마감", regular: "현재가" })[item.usSession] || "현재가")
+    : "현재가";
   return `
     <div class="asset-compact-row">
       <div class="asset-compact-heading">
@@ -2147,15 +2245,28 @@ function renderCompactAssetRow_(item, total, colors) {
         ${renderWeightRowBar_(weight, symbolColor(item, colors))}
       </div>
       <div class="asset-compact-data">
-        <div class="asset-compact-cell current-price"><span class="asset-live-label">현재가</span><span>${formatPrice(item.currentPrice, item.currency)}</span></div>
+        <div class="asset-compact-cell current-price"><span class="asset-live-label">${priceLabel}</span><span>${formatPrice(item.currentPrice, item.currency)}</span></div>
         <div class="asset-compact-cell"><span class="asset-live-label">평가액</span><span class="asset-amount">${formatWon(item.valueKrw)}</span></div>
         <div class="asset-compact-cell asset-compact-meta"><span class="asset-live-label">평단</span><span>${formatPrice(item.avgPrice, item.currency)}</span><span class="asset-live-label">수량</span><span>${formatQty(item.quantity, item.symbol).replace(" 주", "")}</span></div>
         <div class="asset-compact-cell day-change ${dayClass}"><span><span class="asset-price-arrow">${priceDirection}</span>${formatChange(priceChange, item.currency).replace(/^[+-]/, "")}(${priceRateSign}${formatPlainRate2(Math.abs(item.dayChangeRate))})</span></div>
         <div class="asset-compact-cell day-change ${dayClass}"><span>${formatWonSign(dayAmount)}</span></div>
         <div class="asset-compact-cell"><span class="asset-live-label">손익</span><span class="asset-profit ${profitClass}">${formatWonSign(item.profit)} (${formatPlainRate(Math.abs(item.profitRate))})</span></div>
       </div>
+      ${historical ? "" : renderUsRegularCloseRow_(item)}
     </div>
   `;
+}
+
+function renderUsRegularCloseRow_(item) {
+  if (!item.usSession) return "";
+  const extended = ["over", "pre", "after"].includes(item.usSession);
+  const amount = Number(item.regularCloseChangeAmount || 0);
+  const arrow = amount > 0 ? "▲" : amount < 0 ? "▼" : "";
+  const sign = amount > 0 ? "+" : amount < 0 ? "-" : "";
+  const change = `${arrow ? `<span class="asset-price-arrow">${arrow}</span>` : ""}${formatChange(amount, item.currency).replace(/^[+-]/, "")}(${sign}${formatPlainRate2(Math.abs(item.regularCloseChangeRate || 0))})`;
+  const stamp = item.quoteAt ? ` · ${new Date(item.quoteAt).toLocaleTimeString("ko-KR", { timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", hour12: false })}` : "";
+  const warning = item.quoteUnavailable ? `현재 세션 시세 미수신${stamp}` : item.quoteStale ? `마지막 체결${stamp}` : "";
+  return `${extended && item.regularClose > 0 ? `<div class="asset-regular-close"><span class="asset-live-label">정규마감</span><span>${formatPrice(item.regularClose, item.currency)}</span><span class="${amount >= 0 ? "profit" : "loss"}">${change}</span></div>` : ""}${warning ? `<div class="asset-session-warning">${escapeHtml(warning)}</div>` : ""}`;
 }
 
 function renderCompactCashRow_(items, total, fxContext = state.data) {
@@ -2731,7 +2842,7 @@ function renderHistoricalAssetRow(item, total, colors) {
     ...item,
     dayChangeAmount,
     dayChangeRate: Number(hasStoredDayChangeRate ? item.dayChangeRate : item?.dayProfitRate || 0)
-  }, total, colors);
+  }, total, colors, !snapshotDetailOrEmpty_()?.isLive);
 }
 function buildSnapshotDetailFromCachedSnapshots_(requestedDate = "") {
   const today = koreaTodayKey_();
@@ -3047,6 +3158,16 @@ function renderPriceBasisText() {
 
   // 서버 상태는 휴장 여부에 사용하고, 개장 전/장중/마감 시간은 미국 현지시각으로 한 번 더 확인합니다.
   // 일봉 API가 개장 전 당일 날짜의 미완성 행을 반환해도 이를 장마감가로 표시하지 않습니다.
+  const sessionStatus = currentUsMarketStatusForProfit_(now);
+  if (sessionStatus.session) {
+    const fetched = state.data?.debugTiming?.marketStatus;
+    const date = sessionStatus.session === "closed"
+      ? normalizeMarketDateKey_(fetched?.lastCompletedTradeDate)
+      : sessionStatus.sessionDate;
+    const label = formatHistoryShortDateLabelWithDay_(date || sessionStatus.marketDate);
+    const phase = ({ over: "Over", pre: "Pre", regular: "장중현재가", after: "After", closed: "정규마감" })[sessionStatus.session] || "시세확인필요";
+    return `국내 ${localPhase} / 미국 ${label} ${phase} 기준`;
+  }
   const localUsStatus = getLocalUsMarketStatus_(now);
   let marketStatus = state.data?.debugTiming?.marketStatus;
   if (!marketStatus || !isValidYmdKey_(marketStatus.marketDate)) {

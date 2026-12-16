@@ -1061,6 +1061,25 @@ button {
   margin-right: 0.15em;
 }
 
+.asset-regular-close {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 3px 6px;
+  margin-top: 8px;
+  font-family: var(--font-13-family);
+  font-size: var(--font-13-size);
+  font-weight: var(--font-13-weight);
+}
+
+.asset-session-warning {
+  margin-top: 3px;
+  text-align: right;
+  color: var(--color-ui-muted);
+  font-size: var(--font-08-size);
+}
+
 .asset-compact-cell.current-price {
   font-size: var(--font-12-size);
   font-weight: var(--font-12-weight);
