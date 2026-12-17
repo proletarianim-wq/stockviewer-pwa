@@ -473,6 +473,16 @@ function resolveQuoteFx_(base, quoteData) {
   if (succeeded && valid(quoteData.usdKrw)) {
     return { ...quoteData, fxSource: "kis", fxBasisDate: "" };
   }
+  if (quoteData.fxSource === "kis_cached" && valid(quoteData.usdKrw)) {
+    return { ...quoteData, fxBasisDate: "" };
+  }
+  const previous = state.data;
+  const age = Date.now() - Date.parse(previous?.fxObservedAt);
+  if (["kis", "kis_cached"].includes(previous?.fxSource) && valid(previous?.usdKrw) &&
+      age >= 0 && age < 7 * 86400000) {
+    return { ...quoteData, usdKrw: Number(previous.usdKrw), fxSource: "kis_cached",
+      fxObservedAt: previous.fxObservedAt, fxBasisDate: "" };
+  }
   if (valid(base.snapshotFx?.rate)) {
     return { ...quoteData, usdKrw: Number(base.snapshotFx.rate), fxSource: "snapshot", fxBasisDate: base.snapshotFx.date };
   }
@@ -492,6 +502,7 @@ function buildDataFromBase_(base, snapshots = [], quoteData = {}) {
     snapshotFx: base.snapshotFx || null,
     fxSource: quoteData.fxSource,
     fxBasisDate: quoteData.fxBasisDate,
+    fxObservedAt: quoteData.fxObservedAt || "",
     positions: base.positions || [],
     symbols: base.symbols || {},
     watchlists,
@@ -544,7 +555,12 @@ async function fetchQuotesForBase_(base, addProgress, scope = "all") {
 
 async function refreshSnapshotFxIfNeeded_(base, quoteData, addProgress = null) {
   // 미리 읽은 baseData에 환율이 없어도 KIS 실패 시 시트를 직접 다시 조회합니다.
-  if (resolveQuoteFx_({}, quoteData).fxSource === "kis") return;
+  const resolved = resolveQuoteFx_({}, quoteData);
+  if (resolved.fxSource === "kis") return;
+  if (resolved.fxSource === "kis_cached") {
+    addProgress?.("한투 환율 조회에 실패해 최근 정상 조회 환율을 사용합니다.");
+    return;
+  }
   addProgress?.("KIS 환율을 구하지 못해 구글시트의 최근 USD 환율을 조회하고 있습니다.");
   try {
     const data = await loadJsonpAction_("snapshotFx");
@@ -880,9 +896,12 @@ function mergeWorkerQuoteData_(liveData = {}, closeData = null, meta = {}) {
   const usData = meta.usSessionData;
   const usErrors = Array.isArray(usData?.errors) ? usData.errors : [];
 
-  const fxResponses = [usData, ...(meta.useDailyClose ? [closeData, liveData] : [liveData, closeData])].filter(Boolean);
+  const fxResponses = [usData, ...(meta.useDailyClose ? [closeData, liveData] : [liveData, closeData]), domesticCloseData].filter(Boolean);
   const fxData = fxResponses.find(data => data.fxLookupSucceeded === true &&
-    Number(data.usdKrw) > 500 && Number(data.usdKrw) < 3000) || fxResponses[0] || {};
+    Number(data.usdKrw) > 500 && Number(data.usdKrw) < 3000) ||
+    fxResponses.filter(data => data.fxSource === "kis_cached" &&
+      Number(data.usdKrw) > 500 && Number(data.usdKrw) < 3000)
+      .sort((a, b) => Date.parse(b.fxObservedAt) - Date.parse(a.fxObservedAt))[0] || fxResponses[0] || {};
   const usdKrw = Number(fxData.usdKrw || 0);
 
   return {
@@ -892,6 +911,8 @@ function mergeWorkerQuoteData_(liveData = {}, closeData = null, meta = {}) {
     usdKrw,
     fxSource: fxData.fxSource,
     fxLookupSucceeded: fxData.fxLookupSucceeded === true,
+    fxObservedAt: fxData.fxObservedAt || "",
+    fxError: fxData.fxError || "",
     quotes: {
       ...liveQuotes,
       ...domesticCloseQuotes,
@@ -1368,13 +1389,17 @@ function applyQuoteRefresh(data) {
     return;
   }
 
-  const quotes = data?.quotes || {};
-  const usdKrw = Number(data?.usdKrw || state.data?.usdKrw || 0);
+  const resolved = resolveQuoteFx_(state.data || {}, data || {});
+  const quotes = resolved.quotes || {};
+  const usdKrw = Number(resolved.usdKrw || state.data?.usdKrw || 0);
 
   state.data = {
     ...state.data,
     generatedAt: data?.generatedAt || new Date().toISOString(),
-    usdKrw: usdKrw || state.data?.usdKrw
+    usdKrw: usdKrw || state.data?.usdKrw,
+    fxSource: resolved.fxSource,
+    fxBasisDate: resolved.fxBasisDate,
+    fxObservedAt: resolved.fxObservedAt || ""
   };
 
   state.data.holdings = holdings().map(item => updateHoldingWithQuote(item, quotes, usdKrw));
@@ -2129,13 +2154,24 @@ function groupWatchlistItems_(items) {
 }
 
 function renderWatchlistRow(i) {
-  const c = Number(i.dayChangeRate || 0) >= 0 ? "profit" : "loss";
+  const closed = i.usSession === "closed";
+  const unavailable = Boolean(i.quoteUnavailable);
+  const sessionLabel = unavailable ? "" : ({ over: "Over", pre: "Pre", after: "After" })[i.usSession] || "";
+  const status = closed ? "폐장시간" : unavailable ? "시세 미수신" : "";
+  // 표시용 복사본만 변경해 평가액·오늘손익의 사이클 기준은 유지한다.
+  const afterPrice = i.usSession === "after" && !i.quoteUnavailable && Number(i.regularClose) > 0;
+  const changeItem = afterPrice ? {
+    ...i,
+    dayChangeAmount: Number(i.currentPrice) - Number(i.regularClose),
+    dayChangeRate: (Number(i.currentPrice) - Number(i.regularClose)) / Number(i.regularClose)
+  } : i;
+  const c = status ? "" : Number(changeItem.dayChangeRate || 0) >= 0 ? "profit" : "loss";
 
   return `
     <div class="watchlist-row">
       <div class="stock-name">${escapeHtml(i.name || i.symbol)}</div>
-      <div class="watchlist-price current-price">${formatWatchlistPrice(i)}</div>
-      <div class="watchlist-change day-change ${c}">${formatWatchlistChange(i)}</div>
+      <div class="watchlist-price current-price">${sessionLabel ? `<span class="asset-live-label">${sessionLabel}</span> ` : ""}${formatWatchlistPrice(i)}</div>
+      <div class="watchlist-change day-change ${c}">${status ? `<span class="asset-live-label">${status}</span>` : formatWatchlistChange(changeItem)}</div>
     </div>
   `;
 }
@@ -2214,16 +2250,26 @@ function renderAssetAccountDetails(account) {
 function renderAssetFx_(fxContext = state.data) {
   const rate = Number(fxContext?.usdKrw || 0);
   if (!Number.isFinite(rate) || rate <= 0) return "";
-  const source = fxContext?.fxSource;
-  const label = source === "fallback" ? "고정대체환율" : source === "snapshot" ? "저장환율" : "환율";
-  const date = source === "snapshot" && fxContext?.fxBasisDate
-    ? ` · ${String(fxContext.fxBasisDate).slice(5).replace("-", ".")}` : "";
-  return `<span>${label} ${formatNumberFixed(rate, 1)}${escapeHtml(date)}</span>`;
+  return `<span>환율 ${formatNumberFixed(rate, 1)}</span>`;
 }
 
 function renderCompactAssetRow_(item, total, colors, historical = false) {
   const weight = total ? Number(item.valueKrw || 0) / total : 0;
-  const priceChange = Number(item.dayChangeAmount || 0);
+  const marketClosed = !historical && item.usSession === "closed";
+  const missingSession = !historical && item.quoteUnavailable
+    ? ({ over: "Over", pre: "Pre", after: "After" })[item.usSession] : "";
+  const priceStatus = marketClosed ? "폐장시간" : missingSession ? `${missingSession} 시세 미수신` : "";
+  // After 주가 등락만 방금 끝난 정규마감 대비로 표시한다.
+  // 원본 dayChangeAmount/Rate는 사이클 전체 오늘손익 계산을 위해 유지한다.
+  const afterPrice = !historical && item.usSession === "after" &&
+    !item.quoteUnavailable && Number(item.regularClose) > 0;
+  const priceChange = afterPrice
+    ? Number(item.currentPrice) - Number(item.regularClose)
+    : Number(item.dayChangeAmount || 0);
+  const priceRate = afterPrice
+    ? priceChange / Number(item.regularClose)
+    : Number(item.dayChangeRate || 0);
+  const priceClass = priceChange >= 0 ? "profit" : "loss";
   const priceDirection = priceChange > 0 ? "▲" : priceChange < 0 ? "▼" : "";
   const priceRateSign = priceChange > 0 ? "+" : priceChange < 0 ? "-" : "";
   const dayClass = Number(item.dayChangeAmount || 0) >= 0 ? "profit" : "loss";
@@ -2234,6 +2280,10 @@ function renderCompactAssetRow_(item, total, colors, historical = false) {
   const priceLabel = historical ? "현재가" : item.usSession
     ? (item.quoteUnavailable ? (item.currentPrice === item.regularClose ? "정규마감" : "최근시세") : ({ over: "Over", pre: "Pre", after: "After", closed: "정규마감", regular: "현재가" })[item.usSession] || "현재가")
     : "현재가";
+  const regularRow = historical ? "" : renderUsRegularCloseRow_(item);
+  const stamp = item.quoteAt ? ` · ${new Date(item.quoteAt).toLocaleTimeString("ko-KR", { timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", hour12: false })}` : "";
+  const warning = historical || missingSession ? "" : item.quoteUnavailable
+    ? `현재 세션 시세 미수신${stamp}` : "";
   return `
     <div class="asset-compact-row">
       <div class="asset-compact-heading">
@@ -2244,29 +2294,28 @@ function renderCompactAssetRow_(item, total, colors, historical = false) {
         <span class="weight-detail-rate">${formatPlainRate(weight)}</span>
         ${renderWeightRowBar_(weight, symbolColor(item, colors))}
       </div>
-      <div class="asset-compact-data">
+      <div class="asset-compact-data asset-market-data${regularRow ? " asset-market-extended" : ""}">
         <div class="asset-compact-cell current-price"><span class="asset-live-label">${priceLabel}</span><span>${formatPrice(item.currentPrice, item.currency)}</span></div>
-        <div class="asset-compact-cell"><span class="asset-live-label">평가액</span><span class="asset-amount">${formatWon(item.valueKrw)}</span></div>
+        <div class="asset-compact-cell day-change ${priceStatus ? "" : priceClass}">${priceStatus ? `<span class="asset-live-label">${priceStatus}</span>` : `<span title="${afterPrice ? "정규마감 대비" : "전장대비"}"><span class="asset-price-arrow">${priceDirection}</span>${formatChange(priceChange, item.currency).replace(/^[+-]/, "")}(${priceRateSign}${formatPlainRate2(Math.abs(priceRate))})</span>`}</div>
         <div class="asset-compact-cell asset-compact-meta"><span class="asset-live-label">평단</span><span>${formatPrice(item.avgPrice, item.currency)}</span><span class="asset-live-label">수량</span><span>${formatQty(item.quantity, item.symbol).replace(" 주", "")}</span></div>
-        <div class="asset-compact-cell day-change ${dayClass}"><span><span class="asset-price-arrow">${priceDirection}</span>${formatChange(priceChange, item.currency).replace(/^[+-]/, "")}(${priceRateSign}${formatPlainRate2(Math.abs(item.dayChangeRate))})</span></div>
-        <div class="asset-compact-cell day-change ${dayClass}"><span>${formatWonSign(dayAmount)}</span></div>
-        <div class="asset-compact-cell"><span class="asset-live-label">손익</span><span class="asset-profit ${profitClass}">${formatWonSign(item.profit)} (${formatPlainRate(Math.abs(item.profitRate))})</span></div>
+        <div class="asset-compact-cell asset-market-profit"><span class="asset-live-label">손익</span><span class="asset-profit ${profitClass}">${formatWonSign(item.profit)} (${formatPlainRate(Math.abs(item.profitRate))})</span></div>
+        <div class="asset-compact-cell asset-market-value"><span class="asset-live-label">평가액</span><span class="asset-amount">${formatWon(item.valueKrw)}</span></div>
+        <div class="asset-compact-cell day-change asset-market-daily ${dayClass}"><span>${formatWonSign(dayAmount)}</span></div>
+        ${regularRow}
+        ${warning ? `<div class="asset-session-warning asset-market-warning">${escapeHtml(warning)}</div>` : ""}
       </div>
-      ${historical ? "" : renderUsRegularCloseRow_(item)}
     </div>
   `;
 }
 
 function renderUsRegularCloseRow_(item) {
-  if (!item.usSession) return "";
-  const extended = ["over", "pre", "after"].includes(item.usSession);
+  if (!["over", "pre", "after"].includes(item.usSession) || !(item.regularClose > 0)) return "";
   const amount = Number(item.regularCloseChangeAmount || 0);
   const arrow = amount > 0 ? "▲" : amount < 0 ? "▼" : "";
   const sign = amount > 0 ? "+" : amount < 0 ? "-" : "";
   const change = `${arrow ? `<span class="asset-price-arrow">${arrow}</span>` : ""}${formatChange(amount, item.currency).replace(/^[+-]/, "")}(${sign}${formatPlainRate2(Math.abs(item.regularCloseChangeRate || 0))})`;
-  const stamp = item.quoteAt ? ` · ${new Date(item.quoteAt).toLocaleTimeString("ko-KR", { timeZone: "Asia/Seoul", hour: "2-digit", minute: "2-digit", hour12: false })}` : "";
-  const warning = item.quoteUnavailable ? `현재 세션 시세 미수신${stamp}` : item.quoteStale ? `마지막 체결${stamp}` : "";
-  return `${extended && item.regularClose > 0 ? `<div class="asset-regular-close"><span class="asset-live-label">정규마감</span><span>${formatPrice(item.regularClose, item.currency)}</span><span class="${amount >= 0 ? "profit" : "loss"}">${change}</span></div>` : ""}${warning ? `<div class="asset-session-warning">${escapeHtml(warning)}</div>` : ""}`;
+  return `<div class="asset-compact-cell current-price asset-market-regular-price"><span class="asset-live-label">정규마감</span><span>${formatPrice(item.regularClose, item.currency)}</span></div>
+    <div class="asset-compact-cell day-change asset-market-regular-change ${amount >= 0 ? "profit" : "loss"}"><span>${change}</span></div>`;
 }
 
 function renderCompactCashRow_(items, total, fxContext = state.data) {

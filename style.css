@@ -1061,16 +1061,63 @@ button {
   margin-right: 0.15em;
 }
 
-.asset-regular-close {
-  display: flex;
+.asset-market-data {
+  --asset-row-gap-12: 2px; /* 1행 현재가 → 2행 평가액 */
+  --asset-row-gap-23: 12px; /* 2행 평가액 → 3행 정규마감 */
+  /* 빈 그리드 행으로 두 간격을 서로 독립적으로 지정한다. */
+  grid-template-rows: auto var(--asset-row-gap-12) auto;
+  grid-auto-rows: auto;
+  row-gap: 0;
   align-items: baseline;
-  justify-content: flex-start;
-  flex-wrap: wrap;
-  gap: 3px 6px;
-  margin-top: 8px;
-  font-family: var(--font-13-family);
-  font-size: var(--font-13-size);
-  font-weight: var(--font-13-weight);
+}
+
+.asset-market-extended {
+  grid-template-rows: auto var(--asset-row-gap-12) auto var(--asset-row-gap-23) auto;
+}
+
+.asset-market-data > .asset-compact-cell {
+  margin-top: 0;
+  line-height: 1.2;
+}
+
+/* 삼각형은 시각적으로만 확대해 숫자의 줄 높이와 기준선을 유지한다. */
+.asset-market-data .asset-price-arrow {
+  display: inline-block;
+  font-size: 1em;
+  transform: scale(1.25);
+  transform-origin: center;
+}
+
+.asset-market-profit {
+  grid-column: 3;
+  grid-row: 3;
+}
+
+.asset-market-value {
+  grid-column: 1;
+  grid-row: 3;
+}
+
+.asset-market-daily {
+  grid-column: 2;
+  grid-row: 3;
+}
+
+.asset-market-regular-price {
+  grid-column: 1;
+  grid-row: 5;
+}
+
+.asset-market-regular-change {
+  grid-column: 2;
+  grid-row: 5;
+}
+
+.asset-market-data > .asset-market-warning {
+  grid-column: 3;
+  grid-row: 5;
+  margin-top: 0;
+  justify-self: end;
 }
 
 .asset-session-warning {
