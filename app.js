@@ -460,7 +460,7 @@ function quoteSessionFields_(quote) {
   if (!quote?.usSession) return {};
   const fields = ["usSession", "sessionDate", "sessionKey", "sessionStart", "sessionEnd",
     "previousClose", "regularClose", "regularCloseChangeAmount", "regularCloseChangeRate",
-    "regularCloseDate", "cycleBasisDate", "quoteAt", "quoteStale", "quoteUnavailable"];
+    "regularCloseDate", "cycleBasisDate", "quoteAt", "quoteStale", "quoteUnavailable", "usLongClosure"];
   return Object.fromEntries(fields.map(key => [key, quote[key]]));
 }
 
@@ -2154,13 +2154,17 @@ function groupWatchlistItems_(items) {
 }
 
 function renderWatchlistRow(i) {
-  const closed = i.usSession === "closed";
+  const longClosure = i.usSession === "closed" && i.usLongClosure && !i.quoteUnavailable;
+  const closed = i.usSession === "closed" && !longClosure;
   const unavailable = Boolean(i.quoteUnavailable);
   const sessionLabel = unavailable ? "" : ({ over: "Over", pre: "Pre", after: "After" })[i.usSession] || "";
   const status = closed ? "폐장시간" : unavailable ? "시세 미수신" : "";
   // 표시용 복사본만 변경해 평가액·오늘손익의 사이클 기준은 유지한다.
   const afterPrice = i.usSession === "after" && !i.quoteUnavailable && Number(i.regularClose) > 0;
-  const changeItem = afterPrice ? {
+  const changeItem = longClosure ? {
+    ...i, dayChangeAmount: Number(i.regularCloseChangeAmount || 0),
+    dayChangeRate: Number(i.regularCloseChangeRate || 0)
+  } : afterPrice ? {
     ...i,
     dayChangeAmount: Number(i.currentPrice) - Number(i.regularClose),
     dayChangeRate: (Number(i.currentPrice) - Number(i.regularClose)) / Number(i.regularClose)
@@ -2255,7 +2259,8 @@ function renderAssetFx_(fxContext = state.data) {
 
 function renderCompactAssetRow_(item, total, colors, historical = false) {
   const weight = total ? Number(item.valueKrw || 0) / total : 0;
-  const marketClosed = !historical && item.usSession === "closed";
+  const longClosure = !historical && item.usSession === "closed" && item.usLongClosure && !item.quoteUnavailable;
+  const marketClosed = !historical && item.usSession === "closed" && !longClosure;
   const missingSession = !historical && item.quoteUnavailable
     ? ({ over: "Over", pre: "Pre", after: "After" })[item.usSession] : "";
   const priceStatus = marketClosed ? "폐장시간" : missingSession ? `${missingSession} 시세 미수신` : "";
@@ -2263,10 +2268,10 @@ function renderCompactAssetRow_(item, total, colors, historical = false) {
   // 원본 dayChangeAmount/Rate는 사이클 전체 오늘손익 계산을 위해 유지한다.
   const afterPrice = !historical && item.usSession === "after" &&
     !item.quoteUnavailable && Number(item.regularClose) > 0;
-  const priceChange = afterPrice
+  const priceChange = longClosure ? Number(item.regularCloseChangeAmount || 0) : afterPrice
     ? Number(item.currentPrice) - Number(item.regularClose)
     : Number(item.dayChangeAmount || 0);
-  const priceRate = afterPrice
+  const priceRate = longClosure ? Number(item.regularCloseChangeRate || 0) : afterPrice
     ? priceChange / Number(item.regularClose)
     : Number(item.dayChangeRate || 0);
   const priceClass = priceChange >= 0 ? "profit" : "loss";
@@ -2298,9 +2303,9 @@ function renderCompactAssetRow_(item, total, colors, historical = false) {
         <div class="asset-compact-cell current-price"><span class="asset-live-label">${priceLabel}</span><span>${formatPrice(item.currentPrice, item.currency)}</span></div>
         <div class="asset-compact-cell day-change ${priceStatus ? "" : priceClass}">${priceStatus ? `<span class="asset-live-label">${priceStatus}</span>` : `<span title="${afterPrice ? "정규마감 대비" : "전장대비"}"><span class="asset-price-arrow">${priceDirection}</span>${formatChange(priceChange, item.currency).replace(/^[+-]/, "")}(${priceRateSign}${formatPlainRate2(Math.abs(priceRate))})</span>`}</div>
         <div class="asset-compact-cell asset-compact-meta"><span class="asset-live-label">평단</span><span>${formatPrice(item.avgPrice, item.currency)}</span><span class="asset-live-label">수량</span><span>${formatQty(item.quantity, item.symbol).replace(" 주", "")}</span></div>
-        <div class="asset-compact-cell asset-market-profit"><span class="asset-live-label">손익</span><span class="asset-profit ${profitClass}">${formatWonSign(item.profit)} (${formatPlainRate(Math.abs(item.profitRate))})</span></div>
+        <div class="asset-compact-cell asset-market-profit"><span class="asset-live-label">누적</span><span class="asset-profit ${profitClass}">${formatWonSign(item.profit)} (${formatPlainRate(Math.abs(item.profitRate))})</span></div>
         <div class="asset-compact-cell asset-market-value"><span class="asset-live-label">평가액</span><span class="asset-amount">${formatWon(item.valueKrw)}</span></div>
-        <div class="asset-compact-cell day-change asset-market-daily ${dayClass}"><span>${formatWonSign(dayAmount)}</span></div>
+        <div class="asset-compact-cell day-change asset-market-daily ${dayClass}"><span class="asset-live-label">일간</span><span>${formatWonSign(dayAmount)}</span></div>
         ${regularRow}
         ${warning ? `<div class="asset-session-warning asset-market-warning">${escapeHtml(warning)}</div>` : ""}
       </div>
